@@ -1,154 +1,117 @@
-import React, { useState } from 'react';
-import { User } from 'firebase/auth';
+import React, { useEffect, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   CloudUpload,
-  ExternalLink,
-  FilePlus2,
+  Code2,
+  Copy,
   Link2,
   Loader2,
-  LogOut,
   RefreshCw,
+  RotateCcw,
   Unlink,
   X,
 } from 'lucide-react';
-import { Product, SheetConfig } from '../types/pos';
+import { SheetConfig } from '../types/pos';
 import {
-  DEFAULT_MENU_TAB,
-  DEFAULT_TRANSACTIONS_TAB,
-  InspectedSpreadsheet,
-  createPosSpreadsheet,
-  ensureSpreadsheetTabs,
-  inspectExistingSpreadsheet,
-} from '../lib/googleSheets';
-import { GoogleSignInButton } from './GoogleSignInButton';
+  DEFAULT_APPS_SCRIPT_LABEL,
+  DEFAULT_APPS_SCRIPT_URL,
+  REFERENCE_APPS_SCRIPT_CODE,
+  fetchAllFromAppsScript,
+  isValidAppsScriptUrl,
+} from '../lib/appsScript';
 
 interface SheetConnectionModalProps {
   open: boolean;
-  user: User | null;
-  accessToken: string | null;
-  isLoggingIn: boolean;
   sheetConfig: SheetConfig | null;
-  products: Product[];
+  lastSyncedAt: string | null;
+  isSyncing: boolean;
   onClose: () => void;
-  onLogin: () => Promise<void>;
-  onLogout: () => Promise<void>;
-  onConfigSaved: (config: SheetConfig, shouldSyncAfter?: boolean) => void;
+  onConfigSaved: (config: SheetConfig) => void;
   onDisconnectSheet: () => void;
   onSyncFromSheet: () => Promise<void>;
-  onWriteOfficialMenu: () => void;
-  isSyncing: boolean;
+  onWriteCurrentMenu: () => void;
 }
 
 export const SheetConnectionModal: React.FC<SheetConnectionModalProps> = ({
   open,
-  user,
-  accessToken,
-  isLoggingIn,
   sheetConfig,
-  products,
+  lastSyncedAt,
+  isSyncing,
   onClose,
-  onLogin,
-  onLogout,
   onConfigSaved,
   onDisconnectSheet,
   onSyncFromSheet,
-  onWriteOfficialMenu,
-  isSyncing,
+  onWriteCurrentMenu,
 }) => {
-  const [setupMode, setSetupMode] = useState<'create' | 'link'>('create');
-  const [newTitle, setNewTitle] = useState('雲端收銀台 — 營業帳本');
-  const [existingUrl, setExistingUrl] = useState('');
-  const [inspected, setInspected] = useState<InspectedSpreadsheet | null>(null);
-  const [selectedTxTab, setSelectedTxTab] = useState<string>(DEFAULT_TRANSACTIONS_TAB);
-  const [selectedMenuTab, setSelectedMenuTab] = useState<string>(DEFAULT_MENU_TAB);
-  const [isWorking, setIsWorking] = useState(false);
+  const [urlInput, setUrlInput] = useState(
+    sheetConfig?.scriptUrl || DEFAULT_APPS_SCRIPT_URL
+  );
+  const [labelInput, setLabelInput] = useState(
+    sheetConfig?.label || DEFAULT_APPS_SCRIPT_LABEL
+  );
+  const [isTesting, setIsTesting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [pendingCreateConfirm, setPendingCreateConfirm] = useState(false);
+  const [testSummary, setTestSummary] = useState<string | null>(null);
+  const [showRefCode, setShowRefCode] = useState(false);
+  const [copiedCode, setCopiedCode] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setUrlInput(sheetConfig?.scriptUrl || DEFAULT_APPS_SCRIPT_URL);
+      setLabelInput(sheetConfig?.label || DEFAULT_APPS_SCRIPT_LABEL);
+      setErrorMsg(null);
+      setTestSummary(null);
+    }
+  }, [open, sheetConfig]);
 
   if (!open) return null;
 
-  const isAuthenticated = Boolean(user && accessToken);
+  const isConnected = Boolean(sheetConfig?.scriptUrl);
 
-  const handleCreateSpreadsheet = async () => {
-    if (!accessToken) return;
-    setIsWorking(true);
+  const handleTestAndSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedUrl = urlInput.trim();
+    const trimmedLabel = labelInput.trim() || DEFAULT_APPS_SCRIPT_LABEL;
+
+    if (!isValidAppsScriptUrl(trimmedUrl)) {
+      setErrorMsg(
+        '請輸入有效的 Google Apps Script 網頁應用程式網址（開頭為 https://script.google.com/macros/s/.../exec）。'
+      );
+      return;
+    }
+
+    setIsTesting(true);
     setErrorMsg(null);
+    setTestSummary(null);
+
     try {
-      const config = await createPosSpreadsheet(accessToken, newTitle, products);
-      setPendingCreateConfirm(false);
-      onConfigSaved(config, true);
+      const result = await fetchAllFromAppsScript(trimmedUrl);
+      setTestSummary(
+        `連線成功！已讀取 ${result.products.length} 項商品與 ${result.transactions.length} 筆訂單。`
+      );
+      onConfigSaved({
+        scriptUrl: trimmedUrl,
+        label: trimmedLabel,
+      });
     } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : '建立試算表失敗，請稍後再試。');
+      setErrorMsg(
+        err instanceof Error ? err.message : '無法連線至 Google Apps Script，請確認網址與權限。'
+      );
     } finally {
-      setIsWorking(false);
+      setIsTesting(false);
     }
   };
 
-  const handleInspectSpreadsheet = async () => {
-    if (!accessToken) return;
-    setIsWorking(true);
-    setErrorMsg(null);
-    setInspected(null);
+  const handleCopyCode = async () => {
     try {
-      const info = await inspectExistingSpreadsheet(accessToken, existingUrl);
-      setInspected(info);
-      setSelectedTxTab(
-        info.hasTransactionsTab
-          ? DEFAULT_TRANSACTIONS_TAB
-          : info.sheetTitles[0] || DEFAULT_TRANSACTIONS_TAB
-      );
-      setSelectedMenuTab(
-        info.hasMenuTab ? DEFAULT_MENU_TAB : '__CREATE_MENU__'
-      );
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : '無法讀取該試算表，請確認網址與權限。');
-    } finally {
-      setIsWorking(false);
-    }
-  };
-
-  const handleConfirmBindExisting = async () => {
-    if (!accessToken || !inspected) return;
-    setIsWorking(true);
-    setErrorMsg(null);
-    try {
-      const tabsToCreate: string[] = [];
-      let finalTxTab = selectedTxTab;
-      let finalMenuTab = selectedMenuTab;
-
-      if (selectedTxTab === '__CREATE_TX__') {
-        finalTxTab = DEFAULT_TRANSACTIONS_TAB;
-        if (!inspected.sheetTitles.includes(DEFAULT_TRANSACTIONS_TAB)) {
-          tabsToCreate.push(DEFAULT_TRANSACTIONS_TAB);
-        }
-      }
-
-      if (selectedMenuTab === '__CREATE_MENU__') {
-        finalMenuTab = DEFAULT_MENU_TAB;
-        if (!inspected.sheetTitles.includes(DEFAULT_MENU_TAB)) {
-          tabsToCreate.push(DEFAULT_MENU_TAB);
-        }
-      }
-
-      if (tabsToCreate.length > 0) {
-        await ensureSpreadsheetTabs(accessToken, inspected.spreadsheetId, tabsToCreate, products);
-      }
-
-      const config: SheetConfig = {
-        spreadsheetId: inspected.spreadsheetId,
-        spreadsheetTitle: inspected.spreadsheetTitle,
-        spreadsheetUrl: inspected.spreadsheetUrl,
-        transactionsSheetName: finalTxTab,
-        menuSheetName: finalMenuTab === '__NONE__' ? '' : finalMenuTab,
-      };
-      setInspected(null);
-      setExistingUrl('');
-      onConfigSaved(config, true);
-    } catch (err: unknown) {
-      setErrorMsg(err instanceof Error ? err.message : '綁定試算表時發生錯誤。');
-    } finally {
-      setIsWorking(false);
+      await navigator.clipboard.writeText(REFERENCE_APPS_SCRIPT_CODE);
+      setCopiedCode(true);
+      window.setTimeout(() => setCopiedCode(false), 2000);
+    } catch {
+      // ignore clipboard errors in restricted contexts
     }
   };
 
@@ -163,7 +126,7 @@ export const SheetConnectionModal: React.FC<SheetConnectionModalProps> = ({
         {/* Header */}
         <div className="flex items-center justify-between px-6 py-4 border-b border-slate-200">
           <h2 id="sheet-modal-title" className="text-lg font-bold text-slate-900">
-            Google 試算表連線設定
+            Google Apps Script 連線設定
           </h2>
           <button
             type="button"
@@ -176,319 +139,196 @@ export const SheetConnectionModal: React.FC<SheetConnectionModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="p-6 overflow-y-auto space-y-6">
-          {/* Step 1: Google Account Auth */}
-          <div>
-            <div className="text-xs font-semibold text-slate-500 mb-2">
-              步驟 1 · Google 帳號授權
-            </div>
-            {!isAuthenticated ? (
-              <div className="p-5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="space-y-1">
-                  <div className="text-sm font-semibold text-slate-900">
-                    {user ? '請重新驗證試算表存取權限' : '登入 Google 帳號以啟用試算表同步'}
-                  </div>
-                  <p className="text-xs text-slate-600 leading-relaxed">
-                    登入後可直接將每筆結帳紀錄寫入您的 Google 試算表，並於多台平板共用商品清單。
-                  </p>
-                </div>
-                <GoogleSignInButton
-                  onClick={onLogin}
-                  disabled={isLoggingIn}
-                  label={isLoggingIn ? '登入中...' : 'Sign in with Google'}
-                  className="shrink-0"
-                />
-              </div>
-            ) : (
-              <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between gap-4">
+        <div className="p-6 overflow-y-auto space-y-5">
+          {/* Current Status Card */}
+          {isConnected && sheetConfig && (
+            <div className="p-4 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-3">
+              <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                  <div className="flex items-center gap-2 text-sm font-bold text-emerald-950">
                     <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                    <span className="truncate">{user?.displayName || '已登入 Google 帳號'}</span>
+                    <span className="truncate">{sheetConfig.label}（已連線）</span>
                   </div>
-                  <div className="text-xs text-slate-500 truncate mt-0.5">
-                    {user?.email}
+                  <div className="mt-1 text-xs font-mono text-emerald-800/80 break-all">
+                    {sheetConfig.scriptUrl}
                   </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={onLogout}
-                  className="min-h-[40px] px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100 inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  登出
-                </button>
-              </div>
-            )}
-          </div>
-
-          {/* Step 2: Spreadsheet Binding */}
-          {isAuthenticated && (
-            <div>
-              <div className="text-xs font-semibold text-slate-500 mb-2">
-                步驟 2 · 綁定目標試算表
-              </div>
-
-              {sheetConfig ? (
-                <div className="p-5 rounded-xl bg-white border border-slate-200 space-y-4">
-                  <div className="flex items-start justify-between gap-4">
-                    <div className="min-w-0">
-                      <div className="text-base font-bold text-slate-900 truncate">
-                        {sheetConfig.spreadsheetTitle}
-                      </div>
-                      <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500">
-                        <span>結帳分頁：{sheetConfig.transactionsSheetName}</span>
-                        <span aria-hidden="true">·</span>
-                        <span>
-                          商品分頁：{sheetConfig.menuSheetName || '未綁定（僅本機管理）'}
-                        </span>
-                      </div>
-                    </div>
-                    <a
-                      href={sheetConfig.spreadsheetUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-[#1D4ED8] hover:bg-blue-50 inline-flex items-center gap-1.5 shrink-0 whitespace-nowrap"
-                    >
-                      開啟試算表
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  </div>
-
-                  <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center gap-2.5">
-                    <button
-                      type="button"
-                      onClick={onWriteOfficialMenu}
-                      disabled={isSyncing}
-                      className="min-h-[42px] px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60 whitespace-nowrap"
-                    >
-                      <CloudUpload className="w-4 h-4" />
-                      寫入《熱愛105度的你》菜單
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onSyncFromSheet}
-                      disabled={isSyncing}
-                      className="min-h-[42px] px-4 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-60 whitespace-nowrap"
-                    >
-                      <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
-                      {isSyncing ? '同步中...' : '從試算表重新同步'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onDisconnectSheet}
-                      className="min-h-[42px] px-4 py-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-sm font-semibold inline-flex items-center gap-2 whitespace-nowrap"
-                    >
-                      <Unlink className="w-4 h-4" />
-                      更換試算表
-                    </button>
-                  </div>
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {/* Segmented switcher */}
-                  <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-slate-100">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSetupMode('create');
-                        setErrorMsg(null);
-                        setPendingCreateConfirm(false);
-                      }}
-                      className={`min-h-[42px] rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors ${
-                        setupMode === 'create'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <FilePlus2 className="w-4 h-4" />
-                      建立全新試算表
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSetupMode('link');
-                        setErrorMsg(null);
-                        setPendingCreateConfirm(false);
-                      }}
-                      className={`min-h-[42px] rounded-lg text-sm font-semibold inline-flex items-center justify-center gap-2 transition-colors ${
-                        setupMode === 'link'
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
-                    >
-                      <Link2 className="w-4 h-4" />
-                      連結現有試算表
-                    </button>
-                  </div>
-
-                  {setupMode === 'create' ? (
-                    <div className="p-5 rounded-xl border border-slate-200 space-y-4">
-                      <div>
-                        <label
-                          htmlFor="new-sheet-title"
-                          className="block text-sm font-semibold text-slate-800 mb-1.5"
-                        >
-                          新試算表名稱
-                        </label>
-                        <input
-                          id="new-sheet-title"
-                          type="text"
-                          value={newTitle}
-                          onChange={(e) => setNewTitle(e.target.value)}
-                          placeholder="例如：門市收銀紀錄 2026"
-                          className="w-full h-11 px-3.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15"
-                        />
-                        <p className="mt-1.5 text-xs text-slate-500">
-                          將自動於您的 Google 帳號下建立包含「結帳紀錄」與「商品清單」兩張分頁的試算表，並寫入表頭與初始商品。
-                        </p>
-                      </div>
-
-                      {!pendingCreateConfirm ? (
-                        <button
-                          type="button"
-                          onClick={() => setPendingCreateConfirm(true)}
-                          disabled={isWorking || !newTitle.trim()}
-                          className="w-full min-h-[46px] rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-semibold transition-colors disabled:opacity-50"
-                        >
-                          建立並綁定新試算表
-                        </button>
-                      ) : (
-                        <div className="p-4 rounded-xl bg-blue-50/70 border border-blue-200 space-y-3">
-                          <div className="text-sm font-semibold text-slate-900">
-                            確認於 Google 帳號建立試算表「{newTitle.trim()}」？
-                          </div>
-                          <p className="text-xs text-slate-600">
-                            系統將新增一份 Google 試算表並寫入「結帳紀錄」與「商品清單」（共 {products.length} 項商品）表頭資料。
-                          </p>
-                          <div className="flex items-center justify-end gap-2">
-                            <button
-                              type="button"
-                              onClick={() => setPendingCreateConfirm(false)}
-                              disabled={isWorking}
-                              className="min-h-[40px] px-4 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                            >
-                              取消
-                            </button>
-                            <button
-                              type="button"
-                              onClick={handleCreateSpreadsheet}
-                              disabled={isWorking}
-                              className="min-h-[40px] px-4 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold inline-flex items-center gap-1.5"
-                            >
-                              {isWorking && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                              確認建立
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="p-5 rounded-xl border border-slate-200 space-y-4">
-                      <div>
-                        <label
-                          htmlFor="existing-sheet-url"
-                          className="block text-sm font-semibold text-slate-800 mb-1.5"
-                        >
-                          貼上 Google 試算表網址或 ID
-                        </label>
-                        <div className="flex gap-2">
-                          <input
-                            id="existing-sheet-url"
-                            type="text"
-                            value={existingUrl}
-                            onChange={(e) => setExistingUrl(e.target.value)}
-                            placeholder="https://docs.google.com/spreadsheets/d/..."
-                            className="flex-1 h-11 px-3.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15"
-                          />
-                          <button
-                            type="button"
-                            onClick={handleInspectSpreadsheet}
-                            disabled={isWorking || !existingUrl.trim()}
-                            className="min-h-[44px] px-4 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold inline-flex items-center gap-1.5 shrink-0 disabled:opacity-50"
-                          >
-                            {isWorking && <Loader2 className="w-4 h-4 animate-spin" />}
-                            讀取分頁
-                          </button>
-                        </div>
-                      </div>
-
-                      {inspected && (
-                        <div className="pt-4 border-t border-slate-200 space-y-3">
-                          <div className="text-sm font-bold text-slate-900">
-                            已讀取試算表：{inspected.spreadsheetTitle}
-                          </div>
-
-                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                            <div>
-                              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                                結帳紀錄寫入分頁
-                              </label>
-                              <select
-                                value={selectedTxTab}
-                                onChange={(e) => setSelectedTxTab(e.target.value)}
-                                className="w-full h-10 px-3 rounded-lg border border-slate-300 text-sm bg-white text-slate-900"
-                              >
-                                {inspected.sheetTitles.map((title) => (
-                                  <option key={title} value={title}>
-                                    {title}
-                                  </option>
-                                ))}
-                                {!inspected.hasTransactionsTab && (
-                                  <option value="__CREATE_TX__">
-                                    + 新增「{DEFAULT_TRANSACTIONS_TAB}」分頁
-                                  </option>
-                                )}
-                              </select>
-                            </div>
-
-                            <div>
-                              <label className="block text-xs font-semibold text-slate-600 mb-1">
-                                商品清單同步分頁
-                              </label>
-                              <select
-                                value={selectedMenuTab}
-                                onChange={(e) => setSelectedMenuTab(e.target.value)}
-                                className="w-full h-10 px-3 rounded-lg border border-slate-300 text-sm bg-white text-slate-900"
-                              >
-                                {inspected.sheetTitles.map((title) => (
-                                  <option key={title} value={title}>
-                                    {title}
-                                  </option>
-                                ))}
-                                {!inspected.hasMenuTab && (
-                                  <option value="__CREATE_MENU__">
-                                    + 新增「{DEFAULT_MENU_TAB}」分頁
-                                  </option>
-                                )}
-                                <option value="__NONE__">不同步商品（僅本機管理）</option>
-                              </select>
-                            </div>
-                          </div>
-
-                          <button
-                            type="button"
-                            onClick={handleConfirmBindExisting}
-                            disabled={isWorking}
-                            className="w-full min-h-[44px] rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-semibold inline-flex items-center justify-center gap-2 disabled:opacity-50"
-                          >
-                            {isWorking && <Loader2 className="w-4 h-4 animate-spin" />}
-                            確認綁定此試算表並開始同步
-                          </button>
-                        </div>
-                      )}
+                  {lastSyncedAt && (
+                    <div className="mt-1 text-xs text-emerald-700 font-mono tabular-nums">
+                      上次同步：{lastSyncedAt} · 每 10 秒自動更新
                     </div>
                   )}
                 </div>
-              )}
+              </div>
+
+              <div className="pt-2.5 border-t border-emerald-200/70 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onSyncFromSheet}
+                  disabled={isSyncing}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <RefreshCw className={`w-4 h-4 ${isSyncing ? 'animate-spin' : ''}`} />
+                  {isSyncing ? '同步中...' : '立即同步資料'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onWriteCurrentMenu}
+                  disabled={isSyncing}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg bg-white hover:bg-slate-50 border border-slate-200 text-slate-800 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 disabled:opacity-60 whitespace-nowrap"
+                >
+                  <CloudUpload className="w-4 h-4 text-[#1D4ED8]" />
+                  將目前菜單寫入試算表
+                </button>
+                <button
+                  type="button"
+                  onClick={onDisconnectSheet}
+                  className="min-h-[40px] px-3 py-2 rounded-lg border border-slate-200 bg-white hover:bg-red-50 hover:border-red-200 text-slate-600 hover:text-red-700 text-xs sm:text-sm font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
+                >
+                  <Unlink className="w-3.5 h-3.5" />
+                  停用雲端同步
+                </button>
+              </div>
             </div>
           )}
 
-          {errorMsg && (
-            <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">
-              {errorMsg}
+          {/* URL Editor Form */}
+          <form onSubmit={handleTestAndSave} className="space-y-4">
+            <div>
+              <label
+                htmlFor="gas-label-input"
+                className="block text-sm font-semibold text-slate-800 mb-1.5"
+              >
+                連線名稱
+              </label>
+              <input
+                id="gas-label-input"
+                type="text"
+                value={labelInput}
+                onChange={(e) => setLabelInput(e.target.value)}
+                placeholder="例如：熱愛105度的你 — 試算表"
+                maxLength={40}
+                className="w-full h-11 px-3.5 rounded-lg border border-slate-300 text-sm text-slate-900 focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15"
+              />
             </div>
-          )}
+
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label
+                  htmlFor="gas-url-input"
+                  className="block text-sm font-semibold text-slate-800"
+                >
+                  Google Apps Script 網頁應用程式網址（/exec）
+                </label>
+                {urlInput.trim() !== DEFAULT_APPS_SCRIPT_URL && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setUrlInput(DEFAULT_APPS_SCRIPT_URL);
+                      setErrorMsg(null);
+                    }}
+                    className="text-xs font-semibold text-[#1D4ED8] hover:underline inline-flex items-center gap-1"
+                  >
+                    <RotateCcw className="w-3 h-3" />
+                    還原預設網址
+                  </button>
+                )}
+              </div>
+              <textarea
+                id="gas-url-input"
+                rows={3}
+                value={urlInput}
+                onChange={(e) => setUrlInput(e.target.value)}
+                placeholder="https://script.google.com/macros/s/.../exec"
+                className="w-full p-3 rounded-lg border border-slate-300 text-xs font-mono text-slate-900 focus:outline-none focus:border-[#1D4ED8] focus:ring-2 focus:ring-[#1D4ED8]/15 break-all"
+              />
+              <p className="mt-1.5 text-xs text-slate-500 leading-relaxed">
+                免登入 Google 帳號即可於多台平板直接同步「商品清單」與「結帳紀錄」。部署 Apps Script 時請將存取權限設為「所有人」。
+              </p>
+            </div>
+
+            {errorMsg && (
+              <div className="p-3.5 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700 leading-relaxed">
+                {errorMsg}
+              </div>
+            )}
+
+            {testSummary && (
+              <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-800">
+                {testSummary}
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 pt-1">
+              <button
+                type="button"
+                onClick={onClose}
+                className="min-h-[44px] px-4 rounded-lg border border-slate-300 bg-white text-sm font-semibold text-slate-700 hover:bg-slate-50"
+              >
+                關閉
+              </button>
+              <button
+                type="submit"
+                disabled={isTesting || !urlInput.trim()}
+                className="min-h-[44px] px-5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-sm font-semibold inline-flex items-center gap-2 disabled:opacity-50"
+              >
+                {isTesting ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Link2 className="w-4 h-4" />
+                )}
+                {isTesting ? '測試連線中...' : '測試並儲存連線'}
+              </button>
+            </div>
+          </form>
+
+          {/* Optional Collapsible Reference Apps Script Code */}
+          <div className="border-t border-slate-200 pt-4">
+            <button
+              type="button"
+              onClick={() => setShowRefCode((prev) => !prev)}
+              className="w-full flex items-center justify-between text-xs font-semibold text-slate-600 hover:text-slate-900 py-1"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Code2 className="w-4 h-4 text-slate-400" />
+                檢視對應的 Google Apps Script 範例程式碼（doGet / doPost）
+              </span>
+              {showRefCode ? (
+                <ChevronUp className="w-4 h-4" />
+              ) : (
+                <ChevronDown className="w-4 h-4" />
+              )}
+            </button>
+
+            {showRefCode && (
+              <div className="mt-3 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs text-slate-500">
+                    支援讀取菜單與訂單、寫入新訂單、更新訂單狀態及同步菜單。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleCopyCode}
+                    className="min-h-[32px] px-2.5 rounded-md border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-semibold text-slate-700 inline-flex items-center gap-1 shrink-0"
+                  >
+                    {copiedCode ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600" />
+                        已複製
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        複製程式碼
+                      </>
+                    )}
+                  </button>
+                </div>
+                <pre className="p-3.5 rounded-xl bg-slate-900 text-slate-100 text-[11px] font-mono overflow-x-auto max-h-56 leading-relaxed">
+                  {REFERENCE_APPS_SCRIPT_CODE}
+                </pre>
+              </div>
+            )}
+          </div>
         </div>
       </div>
     </div>

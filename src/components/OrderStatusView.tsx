@@ -19,14 +19,14 @@ import {
   SheetConfig,
   TransactionRecord,
 } from '../types/pos';
-import { parseOrderNumber } from '../lib/googleSheets';
+import { parseOrderNumber } from '../lib/appsScript';
 
 interface OrderStatusViewProps {
   deviceRole: DeviceRole;
   products: Product[];
   transactions: TransactionRecord[];
   sheetConfig: SheetConfig | null;
-  isAuthenticated: boolean;
+  isConnected: boolean;
   isSyncing: boolean;
   updatingOrderId: string | null;
   onRequestStatusChange: (record: TransactionRecord, nextStatus: OrderStatus) => void;
@@ -79,7 +79,7 @@ export const OrderStatusView: React.FC<OrderStatusViewProps> = ({
   products,
   transactions,
   sheetConfig,
-  isAuthenticated,
+  isConnected,
   isSyncing,
   updatingOrderId,
   onRequestStatusChange,
@@ -197,7 +197,7 @@ export const OrderStatusView: React.FC<OrderStatusViewProps> = ({
     [sortedFilteredOrders]
   );
 
-  const canSync = Boolean(isAuthenticated && sheetConfig);
+  const canSync = Boolean(isConnected && sheetConfig?.scriptUrl);
 
   const renderOrderCard = (order: TransactionRecord) => {
     const visual = getStatusVisual(order.status);

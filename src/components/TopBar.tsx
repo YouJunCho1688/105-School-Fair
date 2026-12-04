@@ -6,7 +6,7 @@ interface TopBarProps {
   activeTab: AppTab;
   deviceRole: DeviceRole;
   onSelectTab: (tab: AppTab) => void;
-  isSignedIn: boolean;
+  isConnected: boolean;
   sheetConfig: SheetConfig | null;
   onOpenSheetModal: () => void;
 }
@@ -29,11 +29,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   activeTab,
   deviceRole,
   onSelectTab,
-  isSignedIn,
+  isConnected,
   sheetConfig,
   onOpenSheetModal,
 }) => {
-  const isConnected = isSignedIn && Boolean(sheetConfig);
   const isStationRole = deviceRole === 'toast' || deviceRole === 'sausage';
   const navItems = isStationRole ? KITCHEN_NAV : ORDERING_NAV;
   const homeTab: AppTab = isStationRole ? 'orders' : 'pos';
@@ -88,12 +87,8 @@ export const TopBar: React.FC<TopBarProps> = ({
           }`}
         >
           <FileSpreadsheet className="w-4 h-4 shrink-0" />
-          <span className="max-w-[140px] truncate">
-            {isConnected
-              ? sheetConfig?.spreadsheetTitle || '試算表已連線'
-              : isSignedIn
-                ? '綁定試算表'
-                : '連接試算表'}
+          <span className="max-w-[160px] truncate">
+            {isConnected ? sheetConfig?.label || 'Apps Script 試算表' : '設定試算表連線'}
           </span>
         </button>
       </div>

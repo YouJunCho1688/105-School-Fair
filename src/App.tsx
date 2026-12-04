@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { User } from 'firebase/auth';
-import { AlertCircle, CheckCircle2, CloudUpload, Info, X } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Info, X } from 'lucide-react';
 import { ConfirmDialog, ConfirmSummaryRow } from './components/ConfirmDialog';
 import { MenuManagerView } from './components/MenuManagerView';
 import { OrderStatusView } from './components/OrderStatusView';
@@ -15,19 +14,16 @@ import {
   MENU_BRAND_TITLE,
   UTENSIL_DISCOUNT_PER_ITEM,
 } from './data/defaults';
-import { getAccessToken, googleSignIn, initAuth, logout } from './lib/googleAuth';
 import {
-  DEFAULT_MENU_TAB,
-  SheetsAuthError,
-  appendTransactionRow,
-  ensureSpreadsheetTabs,
-  fetchMenuFromSheet,
-  fetchTransactionsFromSheet,
-  inspectExistingSpreadsheet,
+  DEFAULT_APPS_SCRIPT_LABEL,
+  DEFAULT_APPS_SCRIPT_URL,
+  appendTransactionToAppsScript,
+  fetchAllFromAppsScript,
+  isValidAppsScriptUrl,
   parseOrderNumber,
-  syncMenuToSheet,
-  updateTransactionStatusInSheet,
-} from './lib/googleSheets';
+  syncMenuToAppsScript,
+  updateTransactionStatusInAppsScript,
+} from './lib/appsScript';
 import {
   AppTab,
   CartItem,
@@ -44,28 +40,17 @@ import {
 const SYNC_INTERVAL_SECONDS = 10;
 
 const STORAGE_KEYS = {
-  PRODUCTS: 'pos_products_v4_105deg_base',
+  PRODUCTS: 'pos_products_v5_gas',
   QUICK_NOTES: 'pos_quick_notes_v2_105deg',
   TRANSACTIONS: 'pos_transactions_v1',
-  SHEET_CONFIG: 'pos_sheet_config_v1',
+  GAS_CONFIG: 'pos_gas_config_v1',
   DEVICE_ROLE: 'pos_device_role_v2',
 };
 
-function hasOfficial105Menu(list: Product[]): boolean {
-  if (list.length === 0) return false;
-  const names = new Set(list.map((p) => p.name));
-  const hasStandaloneAddons = list.some(
-    (p) => p.category === '配料加購' || p.name.startsWith('加料：')
-  );
-  return (
-    !hasStandaloneAddons &&
-    names.has('蒜味香腸') &&
-    names.has('香蕉巧克力') &&
-    names.has('爆漿巧克力') &&
-    names.has('鮪魚沙拉') &&
-    names.has('玉米起司')
-  );
-}
+const DEFAULT_SHEET_CONFIG: SheetConfig = {
+  scriptUrl: DEFAULT_APPS_SCRIPT_URL,
+  label: DEFAULT_APPS_SCRIPT_LABEL,
+};
 
 function loadFromStorage<T>(key: string, fallback: T): T {
   try {
@@ -74,6 +59,24 @@ function loadFromStorage<T>(key: string, fallback: T): T {
     return JSON.parse(raw) as T;
   } catch {
     return fallback;
+  }
+}
+
+function loadInitialSheetConfig(): SheetConfig | null {
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEYS.GAS_CONFIG);
+    if (raw === null) return DEFAULT_SHEET_CONFIG;
+    const parsed = JSON.parse(raw) as SheetConfig | null;
+    if (parsed === null) return null;
+    if (parsed && typeof parsed.scriptUrl === 'string' && isValidAppsScriptUrl(parsed.scriptUrl)) {
+      return {
+        scriptUrl: parsed.scriptUrl.trim(),
+        label: parsed.label || DEFAULT_APPS_SCRIPT_LABEL,
+      };
+    }
+    return DEFAULT_SHEET_CONFIG;
+  } catch {
+    return DEFAULT_SHEET_CONFIG;
   }
 }
 
@@ -154,7 +157,7 @@ export default function App() {
     return role === 'ordering' ? 'pos' : 'orders';
   });
 
-  // Persisted non-sensitive POS state (OAuth tokens are NEVER stored here)
+  // Persisted POS state
   const [products, setProducts] = useState<Product[]>(() => {
     const saved = loadFromStorage<Product[]>(STORAGE_KEYS.PRODUCTS, DEFAULT_PRODUCTS);
     return saved.length > 0 ? saved : DEFAULT_PRODUCTS;
@@ -165,9 +168,7 @@ export default function App() {
   const [transactions, setTransactions] = useState<TransactionRecord[]>(() =>
     normalizeTransactions(loadFromStorage(STORAGE_KEYS.TRANSACTIONS, []))
   );
-  const [sheetConfig, setSheetConfig] = useState<SheetConfig | null>(() =>
-    loadFromStorage<SheetConfig | null>(STORAGE_KEYS.SHEET_CONFIG, null)
-  );
+  const [sheetConfig, setSheetConfig] = useState<SheetConfig | null>(loadInitialSheetConfig);
 
   // Active checkout session state
   const [cart, setCart] = useState<CartItem[]>([]);
@@ -176,16 +177,12 @@ export default function App() {
   const [diningType, setDiningType] = useState<DiningType>('外帶');
   const [bringOwnUtensils, setBringOwnUtensils] = useState<boolean>(false);
 
-  // Google Auth & 10-second Auto-Sync state (in-memory token only)
-  const [user, setUser] = useState<User | null>(null);
-  const [accessToken, setAccessToken] = useState<string | null>(null);
-  const [isLoggingIn, setIsLoggingIn] = useState(false);
+  // 10-second Auto-Sync state
   const [isSyncing, setIsSyncing] = useState(false);
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(true);
   const [nextSyncInSeconds, setNextSyncInSeconds] = useState(SYNC_INTERVAL_SECONDS);
   const [lastSyncedAt, setLastSyncedAt] = useState<string | null>(null);
   const [updatingOrderId, setUpdatingOrderId] = useState<string | null>(null);
-  const [sheetMenuNeedsUpdate, setSheetMenuNeedsUpdate] = useState(false);
 
   // Modals & Toasts
   const [sheetModalOpen, setSheetModalOpen] = useState(false);
@@ -194,9 +191,10 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const isSyncingRef = useRef(false);
-  const isSheetConnected = Boolean(user && accessToken && sheetConfig);
+  const didInitialSyncRef = useRef(false);
+  const isSheetConnected = Boolean(sheetConfig?.scriptUrl);
 
-  // Real-time next order ID calculated from today's transactions (updates on every sync & checkout)
+  // Real-time next order ID calculated from today's transactions
   const nextOrderId = useMemo(() => {
     const todayDate = formatNow().date;
     return getNextSequentialOrder(transactions, todayDate).orderId;
@@ -232,7 +230,7 @@ export default function App() {
     );
   };
 
-  // Save non-sensitive local caches
+  // Persist local caches
   useEffect(() => {
     try {
       window.localStorage.setItem(STORAGE_KEYS.DEVICE_ROLE, JSON.stringify(deviceRole));
@@ -270,65 +268,30 @@ export default function App() {
 
   useEffect(() => {
     try {
-      if (sheetConfig) {
-        window.localStorage.setItem(STORAGE_KEYS.SHEET_CONFIG, JSON.stringify(sheetConfig));
-      } else {
-        window.localStorage.removeItem(STORAGE_KEYS.SHEET_CONFIG);
-      }
+      window.localStorage.setItem(STORAGE_KEYS.GAS_CONFIG, JSON.stringify(sheetConfig));
     } catch {
       // ignore
     }
   }, [sheetConfig]);
 
-  // Listen to Firebase Auth state
-  useEffect(() => {
-    const unsubscribe = initAuth(
-      (authedUser, token) => {
-        setUser(authedUser);
-        setAccessToken(token);
-      },
-      (maybeUser) => {
-        setUser(maybeUser);
-        setAccessToken(null);
-      }
-    );
-    return () => unsubscribe();
-  }, []);
-
-  const handleAuthError = useCallback(
-    (err: unknown): boolean => {
-      if (err instanceof SheetsAuthError) {
-        setAccessToken(null);
-        pushToast('error', 'Google 授權已逾時', '請重新登入 Google 帳號，目前資料已完整保留。');
-        setSheetModalOpen(true);
-        return true;
-      }
-      return false;
-    },
-    [pushToast]
-  );
-
   const syncAllFromSheet = useCallback(
     async (options?: {
-      overrideToken?: string;
       overrideConfig?: SheetConfig;
       silent?: boolean;
+      includeMenu?: boolean;
     }) => {
-      const token = options?.overrideToken || getAccessToken() || accessToken;
       const cfg = options?.overrideConfig || sheetConfig;
       const silent = Boolean(options?.silent);
+      const includeMenu = options?.includeMenu ?? true;
 
-      if (!token || !cfg || isSyncingRef.current) return;
+      if (!cfg?.scriptUrl || isSyncingRef.current) return;
 
       isSyncingRef.current = true;
       setIsSyncing(true);
       try {
-        const [remoteTx, remoteMenu] = await Promise.all([
-          fetchTransactionsFromSheet(token, cfg),
-          !silent && cfg.menuSheetName
-            ? fetchMenuFromSheet(token, cfg)
-            : Promise.resolve<Product[] | null>(null),
-        ]);
+        const { products: remoteMenu, transactions: remoteTx } = await fetchAllFromAppsScript(
+          cfg.scriptUrl
+        );
 
         // Preserve unsynced local transactions so nothing is ever lost
         setTransactions((prev) => {
@@ -340,18 +303,8 @@ export default function App() {
           return [...uniqueLocal, ...remoteTx];
         });
 
-        // Only check menu on manual / initial sync; never let old remote rows overwrite 《熱愛105度的你》
-        if (!silent) {
-          if (!cfg.menuSheetName) {
-            setSheetMenuNeedsUpdate(true);
-          } else if (remoteMenu !== null) {
-            if (!hasOfficial105Menu(remoteMenu)) {
-              setSheetMenuNeedsUpdate(true);
-            } else {
-              setProducts(remoteMenu);
-              setSheetMenuNeedsUpdate(false);
-            }
-          }
+        if (includeMenu && remoteMenu.length > 0) {
+          setProducts(remoteMenu);
         }
 
         setLastSyncedAt(formatNow().clockTime);
@@ -361,15 +314,15 @@ export default function App() {
           pushToast(
             'success',
             '試算表同步完成',
-            `已載入 ${remoteTx.length} 筆訂單紀錄。`
+            `已同步 ${remoteMenu.length} 項商品與 ${remoteTx.length} 筆訂單。`
           );
         }
       } catch (err: unknown) {
-        if (!handleAuthError(err) && !silent) {
+        if (!silent) {
           pushToast(
             'error',
-            '讀取試算表失敗',
-            err instanceof Error ? err.message : '請確認試算表權限與網路連線。'
+            '讀取 Apps Script 失敗',
+            err instanceof Error ? err.message : '請確認 Apps Script 網址與部署權限。'
           );
         }
       } finally {
@@ -377,10 +330,17 @@ export default function App() {
         setIsSyncing(false);
       }
     },
-    [accessToken, sheetConfig, handleAuthError, pushToast]
+    [sheetConfig, pushToast]
   );
 
-  // Automatic 10-second Google Sheets Refresh Polling
+  // Initial sync on load so live menu & orders from Apps Script appear immediately
+  useEffect(() => {
+    if (didInitialSyncRef.current || !sheetConfig?.scriptUrl) return;
+    didInitialSyncRef.current = true;
+    void syncAllFromSheet({ silent: true, includeMenu: true });
+  }, [sheetConfig, syncAllFromSheet]);
+
+  // Automatic 10-second Apps Script Refresh Polling
   useEffect(() => {
     if (!isSheetConnected || !autoSyncEnabled) {
       setNextSyncInSeconds(SYNC_INTERVAL_SECONDS);
@@ -394,7 +354,8 @@ export default function App() {
 
       setNextSyncInSeconds((prev) => {
         if (prev <= 1) {
-          void syncAllFromSheet({ silent: true });
+          // Only pull menu on background sync when user is not on the Menu Manager tab
+          void syncAllFromSheet({ silent: true, includeMenu: activeTab !== 'menu' });
           return SYNC_INTERVAL_SECONDS;
         }
         return prev - 1;
@@ -403,7 +364,7 @@ export default function App() {
 
     const handleVisibility = () => {
       if (!document.hidden && !isSyncingRef.current) {
-        void syncAllFromSheet({ silent: true });
+        void syncAllFromSheet({ silent: true, includeMenu: activeTab !== 'menu' });
       }
     };
 
@@ -413,39 +374,7 @@ export default function App() {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [isSheetConnected, autoSyncEnabled, isConfirmLoading, syncAllFromSheet]);
-
-  const handleLogin = async () => {
-    setIsLoggingIn(true);
-    try {
-      const result = await googleSignIn();
-      setUser(result.user);
-      setAccessToken(result.accessToken);
-      pushToast('success', '已完成 Google 帳號登入', result.user.email || undefined);
-      if (sheetConfig) {
-        await syncAllFromSheet({
-          overrideToken: result.accessToken,
-          overrideConfig: sheetConfig,
-        });
-      }
-    } catch (err: unknown) {
-      pushToast(
-        'error',
-        'Google 登入未完成',
-        err instanceof Error ? err.message : '請允許彈出視窗並再試一次。'
-      );
-    } finally {
-      setIsLoggingIn(false);
-    }
-  };
-
-  const handleLogout = async () => {
-    await logout();
-    setUser(null);
-    setAccessToken(null);
-    setSheetMenuNeedsUpdate(false);
-    pushToast('info', '已登出 Google 帳號');
-  };
+  }, [isSheetConnected, autoSyncEnabled, isConfirmLoading, activeTab, syncAllFromSheet]);
 
   // Cart Handlers
   const handleAddProduct = (product: Product) => {
@@ -539,7 +468,7 @@ export default function App() {
     setBringOwnUtensils(false);
   };
 
-  // Explicit Confirmation Flow for Checkout with Sequential Order ID (#001, #002...), DiningType & Utensil Discount
+  // Explicit Confirmation Flow for Checkout
   const handleRequestCheckout = (cashReceived: number, changeAmount: number) => {
     if (cart.length === 0) return;
     const subtotalAmount = cart.reduce((sum, item) => sum + item.unitPrice * item.quantity, 0);
@@ -552,7 +481,7 @@ export default function App() {
       : 0;
     const totalAmount = Math.max(0, subtotalAmount - utensilDiscount);
     const itemsSummary = cart.map((item) => `${item.name}×${item.quantity}`).join('、');
-    const isSheetReady = Boolean(accessToken && sheetConfig);
+    const isSheetReady = Boolean(sheetConfig?.scriptUrl);
     const { date: todayDate } = formatNow();
     const previewOrder = getNextSequentialOrder(transactions, todayDate);
 
@@ -598,8 +527,8 @@ export default function App() {
     summaryRows.push({
       label: '寫入位置',
       value: isSheetReady
-        ? `${sheetConfig?.spreadsheetTitle}（${sheetConfig?.transactionsSheetName}）`
-        : '本機暫存（尚未連接 Google 試算表）',
+        ? sheetConfig?.label || DEFAULT_APPS_SCRIPT_LABEL
+        : '本機暫存（尚未連接試算表）',
     });
 
     setConfirmState({
@@ -607,8 +536,8 @@ export default function App() {
         ? `確認送出 ${previewOrder.orderId}（${diningType}）並寫入試算表？`
         : `確認完成本機訂單 ${previewOrder.orderId}（${diningType}）？`,
       description: isSheetReady
-        ? '確認後將寫入 Google 試算表，熱壓吐司組與烤香腸組於 10 秒內將自動同步看到此訂單。'
-        : '目前尚未登入或綁定試算表，訂單將先儲存於本機紀錄中，連線後可隨時補同步。',
+        ? '確認後將透過 Google Apps Script 寫入試算表，熱壓吐司組與烤香腸組於 10 秒內將自動同步看到此訂單。'
+        : '目前尚未啟用試算表連線，訂單將先儲存於本機紀錄中，連線後可隨時補同步。',
       summaryRows,
       confirmLabel: isSheetReady ? '確認寫入試算表' : '確認記錄（本機）',
       tone: 'success',
@@ -633,10 +562,9 @@ export default function App() {
           syncedToSheet: false,
         };
 
-        const token = getAccessToken() || accessToken;
-        if (token && sheetConfig) {
+        if (sheetConfig?.scriptUrl) {
           try {
-            await appendTransactionRow(token, sheetConfig, record);
+            await appendTransactionToAppsScript(sheetConfig.scriptUrl, record);
             const syncedRecord: TransactionRecord = { ...record, syncedToSheet: true };
             setTransactions((prev) => [syncedRecord, ...prev]);
             setCart([]);
@@ -647,20 +575,18 @@ export default function App() {
             pushToast(
               'success',
               `訂單 ${seq.orderId}（${diningType}）結帳完成 · NT$ ${totalAmount.toLocaleString()}`,
-              `已寫入試算表「${sheetConfig.transactionsSheetName}」。`
+              '已透過 Apps Script 寫入 Google 試算表。'
             );
           } catch (err: unknown) {
-            if (!handleAuthError(err)) {
-              setTransactions((prev) => [record, ...prev]);
-              setCart([]);
-              setNote('');
-              setBringOwnUtensils(false);
-              pushToast(
-                'error',
-                '寫入試算表失敗，已先暫存本機',
-                err instanceof Error ? err.message : '可至「營收與紀錄」補同步。'
-              );
-            }
+            setTransactions((prev) => [record, ...prev]);
+            setCart([]);
+            setNote('');
+            setBringOwnUtensils(false);
+            pushToast(
+              'error',
+              '寫入試算表失敗，已先暫存本機',
+              err instanceof Error ? err.message : '可至「營收與紀錄」補同步。'
+            );
           }
         } else {
           setTransactions((prev) => [record, ...prev]);
@@ -670,19 +596,18 @@ export default function App() {
           pushToast(
             'info',
             `已完成本機訂單 ${seq.orderId}（${diningType}）· NT$ ${totalAmount.toLocaleString()}`,
-            '連接 Google 試算表後即可每 10 秒跨裝置同步。'
+            '設定 Apps Script 連線後即可每 10 秒跨裝置同步。'
           );
         }
       },
     });
   };
 
-  // Order Status Update (with Explicit Confirmation before Google Sheets write)
+  // Order Status Update (synced via Apps Script)
   const handleRequestStatusChange = (record: TransactionRecord, nextStatus: OrderStatus) => {
     if (record.status === nextStatus) return;
 
-    const token = getAccessToken() || accessToken;
-    const canWriteToSheet = Boolean(token && sheetConfig && record.syncedToSheet);
+    const canWriteToSheet = Boolean(sheetConfig?.scriptUrl && record.syncedToSheet);
 
     if (!canWriteToSheet) {
       setTransactions((prev) =>
@@ -698,9 +623,14 @@ export default function App() {
 
     setConfirmState({
       title: `確認將訂單 ${record.orderId} 更新為「${nextStatus}」？`,
-      description: `確認後將同步更新 Google 試算表「${sheetConfig?.spreadsheetTitle}」中此筆訂單的狀態欄位。`,
+      description: `確認後將透過 Apps Script 同步更新「${sheetConfig?.label}」中此筆訂單的狀態欄位。`,
       summaryRows: [
-        { label: '訂單編號', value: `${record.orderId}（${record.diningType || '外帶'}）`, highlight: true, mono: true },
+        {
+          label: '訂單編號',
+          value: `${record.orderId}（${record.diningType || '外帶'}）`,
+          highlight: true,
+          mono: true,
+        },
         { label: '品項明細', value: record.itemsSummary },
         ...(record.note ? [{ label: '備註訊息', value: record.note }] : []),
         { label: '狀態變更', value: `${record.status} → ${nextStatus}`, highlight: true },
@@ -708,20 +638,14 @@ export default function App() {
       confirmLabel: `確認更新為「${nextStatus}」`,
       tone: nextStatus === '完成' ? 'success' : 'primary',
       onConfirm: async () => {
-        const currentToken = getAccessToken() || accessToken;
-        if (!currentToken || !sheetConfig) return;
+        if (!sheetConfig?.scriptUrl) return;
         setUpdatingOrderId(record.orderId);
         try {
-          const updatedRow = await updateTransactionStatusInSheet(
-            currentToken,
-            sheetConfig,
-            record,
-            nextStatus
-          );
+          await updateTransactionStatusInAppsScript(sheetConfig.scriptUrl, record, nextStatus);
           setTransactions((prev) =>
             prev.map((item) =>
               item.orderId === record.orderId && item.timestamp === record.timestamp
-                ? { ...item, status: nextStatus, sheetRowNumber: updatedRow }
+                ? { ...item, status: nextStatus }
                 : item
             )
           );
@@ -733,13 +657,11 @@ export default function App() {
             '已同步至 Google 試算表。'
           );
         } catch (err: unknown) {
-          if (!handleAuthError(err)) {
-            pushToast(
-              'error',
-              '更新試算表訂單狀態失敗',
-              err instanceof Error ? err.message : '請稍後再試或先手動同步。'
-            );
-          }
+          pushToast(
+            'error',
+            '更新試算表訂單狀態失敗',
+            err instanceof Error ? err.message : '請稍後再試或先手動同步。'
+          );
         } finally {
           setUpdatingOrderId(null);
         }
@@ -747,57 +669,40 @@ export default function App() {
     });
   };
 
-  // Explicit Confirmation for Pushing Menu Updates to Google Sheets
+  // Explicit Confirmation for Pushing Menu Updates via Apps Script
   const requestSyncMenuToSheet = (targetProducts: Product[], customTitle?: string) => {
-    if (!accessToken || !sheetConfig) {
+    if (!sheetConfig?.scriptUrl) {
       setSheetModalOpen(true);
-      pushToast('info', '請先連接 Google 試算表', '登入並綁定試算表後即可一鍵寫入完整菜單。');
+      pushToast('info', '請先設定 Apps Script 連線', '綁定網址後即可將菜單寫入 Google 試算表。');
       return;
     }
 
-    const targetTabName = sheetConfig.menuSheetName || DEFAULT_MENU_TAB;
-
     setConfirmState({
-      title: customTitle || `確認將《${MENU_BRAND_TITLE}》菜單寫入 Google 試算表？`,
-      description: `此操作會將目前的 ${targetProducts.length} 項主菜單（蒜味香腸、特價3根100元與6款熱壓吐司；加料改為點入吐司自訂）寫入試算表「${sheetConfig.spreadsheetTitle}」的「${targetTabName}」分頁。`,
+      title: customTitle || `確認將目前 ${targetProducts.length} 項商品寫入試算表？`,
+      description: `此操作會透過 Apps Script 將目前的 ${targetProducts.length} 項商品同步覆寫至「${sheetConfig.label}」的商品清單。`,
       summaryRows: [
-        { label: '目標試算表', value: sheetConfig.spreadsheetTitle },
-        { label: '目標分頁', value: targetTabName },
+        { label: '目標連線', value: sheetConfig.label },
         { label: '寫入商品數', value: `${targetProducts.length} 項`, mono: true },
       ],
       confirmLabel: '確認寫入試算表',
       tone: 'primary',
       onConfirm: async () => {
-        const token = getAccessToken() || accessToken;
-        if (!token || !sheetConfig) return;
+        if (!sheetConfig?.scriptUrl) return;
         try {
-          let activeConfig = sheetConfig;
-          if (!activeConfig.menuSheetName) {
-            const inspected = await inspectExistingSpreadsheet(token, activeConfig.spreadsheetId);
-            if (!inspected.sheetTitles.includes(DEFAULT_MENU_TAB)) {
-              await ensureSpreadsheetTabs(token, activeConfig.spreadsheetId, [DEFAULT_MENU_TAB]);
-            }
-            activeConfig = { ...activeConfig, menuSheetName: DEFAULT_MENU_TAB };
-            setSheetConfig(activeConfig);
-          }
-
-          await syncMenuToSheet(token, activeConfig, targetProducts);
+          await syncMenuToAppsScript(sheetConfig.scriptUrl, targetProducts);
           setProducts(targetProducts);
-          setSheetMenuNeedsUpdate(false);
           setLastSyncedAt(formatNow().clockTime);
           pushToast(
             'success',
-            `已將《${MENU_BRAND_TITLE}》菜單寫入試算表`,
+            '已將商品菜單寫入試算表',
             `共更新 ${targetProducts.length} 項商品。`
           );
         } catch (err: unknown) {
-          if (!handleAuthError(err)) {
-            pushToast(
-              'error',
-              '寫入商品至試算表失敗',
-              err instanceof Error ? err.message : '請稍後再試。'
-            );
-          }
+          pushToast(
+            'error',
+            '寫入商品至試算表失敗',
+            err instanceof Error ? err.message : '請確認 Apps Script 的 doPost 是否支援 syncMenu。'
+          );
         }
       },
     });
@@ -805,16 +710,16 @@ export default function App() {
 
   const handleApplyOfficialMenu = () => {
     setProducts(DEFAULT_PRODUCTS);
-    if (accessToken && sheetConfig) {
+    if (sheetConfig?.scriptUrl) {
       requestSyncMenuToSheet(
         DEFAULT_PRODUCTS,
-        `確認將《${MENU_BRAND_TITLE}》8 項主菜單寫入試算表？`
+        `確認將《${MENU_BRAND_TITLE}》8 項預設菜單寫入試算表？`
       );
     } else {
       pushToast(
         'success',
-        `已套用《${MENU_BRAND_TITLE}》主菜單`,
-        '連接 Google 試算表後點擊「寫入 Google 試算表」即可同步。'
+        `已套用《${MENU_BRAND_TITLE}》預設菜單`,
+        '設定 Apps Script 連線後即可同步寫入試算表。'
       );
     }
   };
@@ -824,7 +729,11 @@ export default function App() {
       ? [...products, product]
       : products.map((p) => (p.id === product.id ? product : p));
     setProducts(nextProducts);
-    pushToast('success', isNew ? `已新增商品「${product.name}」` : `已更新商品「${product.name}」`);
+    pushToast(
+      'success',
+      isNew ? `已新增商品「${product.name}」` : `已更新商品「${product.name}」`,
+      sheetConfig?.scriptUrl ? '完成編輯後可點擊「寫入 Google 試算表」同步至其他平板。' : undefined
+    );
   };
 
   const handleToggleProductActive = (product: Product) => {
@@ -834,7 +743,7 @@ export default function App() {
   };
 
   const handleDeleteProduct = (product: Product) => {
-    const canSyncMenu = Boolean(accessToken && sheetConfig && sheetConfig.menuSheetName);
+    const canSyncMenu = Boolean(sheetConfig?.scriptUrl);
     setConfirmState({
       title: `確認刪除商品「${product.name}」？`,
       description: canSyncMenu
@@ -855,54 +764,58 @@ export default function App() {
   };
 
   const handlePullMenuFromSheet = async () => {
-    const token = getAccessToken() || accessToken;
-    if (!token || !sheetConfig || !sheetConfig.menuSheetName) return;
+    if (!sheetConfig?.scriptUrl) return;
     setIsSyncing(true);
     try {
-      const remoteMenu = await fetchMenuFromSheet(token, sheetConfig);
+      const { products: remoteMenu } = await fetchAllFromAppsScript(sheetConfig.scriptUrl);
       if (remoteMenu.length === 0) {
         pushToast('info', '試算表商品清單為空', '未覆蓋您目前的本機商品。');
       } else {
         setProducts(remoteMenu);
-        setSheetMenuNeedsUpdate(false);
         setLastSyncedAt(formatNow().clockTime);
         pushToast('success', '已從試算表載入最新菜單', `共讀取 ${remoteMenu.length} 項商品。`);
       }
     } catch (err: unknown) {
-      if (!handleAuthError(err)) {
-        pushToast(
-          'error',
-          '載入商品失敗',
-          err instanceof Error ? err.message : '請稍後再試。'
-        );
-      }
+      pushToast(
+        'error',
+        '載入商品失敗',
+        err instanceof Error ? err.message : '請稍後再試。'
+      );
     } finally {
       setIsSyncing(false);
     }
   };
 
   const handleRequestRetrySyncOrder = (record: TransactionRecord) => {
-    if (!accessToken || !sheetConfig) {
+    if (!sheetConfig?.scriptUrl) {
       setSheetModalOpen(true);
       return;
     }
 
     setConfirmState({
       title: '確認補寫入此筆結帳紀錄至試算表？',
-      description: `將把本機暫存訂單 ${record.orderId} 寫入試算表「${sheetConfig.spreadsheetTitle}」。`,
+      description: `將把本機暫存訂單 ${record.orderId} 透過 Apps Script 寫入「${sheetConfig.label}」。`,
       summaryRows: [
-        { label: '訂單編號', value: `${record.orderId}（${record.diningType || '外帶'}）`, mono: true },
+        {
+          label: '訂單編號',
+          value: `${record.orderId}（${record.diningType || '外帶'}）`,
+          mono: true,
+        },
         { label: '品項明細', value: record.itemsSummary },
         { label: '訂單狀態', value: record.status || '未完成' },
-        { label: '總金額', value: `NT$ ${record.totalAmount.toLocaleString()}`, highlight: true, mono: true },
+        {
+          label: '總金額',
+          value: `NT$ ${record.totalAmount.toLocaleString()}`,
+          highlight: true,
+          mono: true,
+        },
       ],
       confirmLabel: '確認寫入試算表',
       tone: 'primary',
       onConfirm: async () => {
-        const token = getAccessToken() || accessToken;
-        if (!token || !sheetConfig) return;
+        if (!sheetConfig?.scriptUrl) return;
         try {
-          await appendTransactionRow(token, sheetConfig, record);
+          await appendTransactionToAppsScript(sheetConfig.scriptUrl, record);
           setTransactions((prev) =>
             prev.map((item) =>
               item.orderId === record.orderId && item.timestamp === record.timestamp
@@ -913,13 +826,11 @@ export default function App() {
           setLastSyncedAt(formatNow().clockTime);
           pushToast('success', '補同步成功', `訂單 ${record.orderId} 已寫入 Google 試算表。`);
         } catch (err: unknown) {
-          if (!handleAuthError(err)) {
-            pushToast(
-              'error',
-              '補同步失敗',
-              err instanceof Error ? err.message : '請稍後再試。'
-            );
-          }
+          pushToast(
+            'error',
+            '補同步失敗',
+            err instanceof Error ? err.message : '請稍後再試。'
+          );
         }
       },
     });
@@ -942,7 +853,7 @@ export default function App() {
         activeTab={activeTab}
         deviceRole={deviceRole}
         onSelectTab={setActiveTab}
-        isSignedIn={Boolean(user && accessToken)}
+        isConnected={isSheetConnected}
         sheetConfig={sheetConfig}
         onOpenSheetModal={() => setSheetModalOpen(true)}
       />
@@ -956,40 +867,8 @@ export default function App() {
         nextSyncInSeconds={nextSyncInSeconds}
         lastSyncedAt={lastSyncedAt}
         isSyncing={isSyncing}
-        onManualSync={() => void syncAllFromSheet()}
+        onManualSync={() => void syncAllFromSheet({ includeMenu: true })}
       />
-
-      {/* Prompt Banner when connected Google Sheet still doesn't have the latest 《熱愛105度的你》 base menu */}
-      {sheetMenuNeedsUpdate && isSheetConnected && sheetConfig && (
-        <div className="bg-amber-50 border-b border-amber-200 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          <div className="text-xs sm:text-sm font-medium text-amber-950">
-            已更新為《{MENU_BRAND_TITLE}》8 項主菜單（加料改為點入吐司自訂），點擊即可同步覆寫 Google 試算表「{sheetConfig.menuSheetName || DEFAULT_MENU_TAB}」。
-          </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() =>
-                requestSyncMenuToSheet(
-                  DEFAULT_PRODUCTS,
-                  `確認將《${MENU_BRAND_TITLE}》8 項主菜單寫入 Google 試算表？`
-                )
-              }
-              className="min-h-[34px] px-3.5 rounded-lg bg-[#1D4ED8] hover:bg-[#1E40AF] text-white text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <CloudUpload className="w-3.5 h-3.5" />
-              立即寫入試算表
-            </button>
-            <button
-              type="button"
-              onClick={() => setSheetMenuNeedsUpdate(false)}
-              aria-label="關閉提醒"
-              className="w-8 h-8 rounded-md flex items-center justify-center text-amber-700 hover:bg-amber-100"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        </div>
-      )}
 
       <main className="flex-1 min-h-0">
         {activeTab === 'pos' && (
@@ -1021,11 +900,11 @@ export default function App() {
             products={products}
             transactions={transactions}
             sheetConfig={sheetConfig}
-            isAuthenticated={Boolean(user && accessToken)}
+            isConnected={isSheetConnected}
             isSyncing={isSyncing}
             updatingOrderId={updatingOrderId}
             onRequestStatusChange={handleRequestStatusChange}
-            onSyncFromSheet={() => syncAllFromSheet()}
+            onSyncFromSheet={() => syncAllFromSheet({ includeMenu: true })}
             onOpenSheetModal={() => setSheetModalOpen(true)}
           />
         )}
@@ -1035,7 +914,7 @@ export default function App() {
             products={products}
             quickNotes={quickNotes}
             sheetConfig={sheetConfig}
-            isAuthenticated={Boolean(user && accessToken)}
+            isConnected={isSheetConnected}
             isSyncing={isSyncing}
             onSaveProduct={handleSaveProduct}
             onDeleteProduct={handleDeleteProduct}
@@ -1055,48 +934,37 @@ export default function App() {
           <SalesReportView
             transactions={transactions}
             sheetConfig={sheetConfig}
-            isAuthenticated={Boolean(user && accessToken)}
+            isConnected={isSheetConnected}
             isSyncing={isSyncing}
-            onSyncFromSheet={() => syncAllFromSheet()}
+            onSyncFromSheet={() => syncAllFromSheet({ includeMenu: true })}
             onRequestRetrySyncOrder={handleRequestRetrySyncOrder}
             onOpenSheetModal={() => setSheetModalOpen(true)}
           />
         )}
       </main>
 
-      {/* Google Sheets Connection Modal */}
+      {/* Google Apps Script Connection Modal */}
       <SheetConnectionModal
         open={sheetModalOpen}
-        user={user}
-        accessToken={accessToken}
-        isLoggingIn={isLoggingIn}
         sheetConfig={sheetConfig}
-        products={products}
+        lastSyncedAt={lastSyncedAt}
+        isSyncing={isSyncing}
         onClose={() => setSheetModalOpen(false)}
-        onLogin={handleLogin}
-        onLogout={handleLogout}
-        onConfigSaved={(newConfig, shouldSyncAfter) => {
+        onConfigSaved={(newConfig) => {
           setSheetConfig(newConfig);
           setSheetModalOpen(false);
-          pushToast('success', '已綁定 Google 試算表', newConfig.spreadsheetTitle);
-          if (shouldSyncAfter) {
-            void syncAllFromSheet({ overrideConfig: newConfig });
-          }
+          pushToast('success', '已更新 Apps Script 連線', newConfig.label);
+          void syncAllFromSheet({ overrideConfig: newConfig, includeMenu: true });
         }}
         onDisconnectSheet={() => {
           setSheetConfig(null);
-          setSheetMenuNeedsUpdate(false);
-          pushToast('info', '已解除試算表連結');
+          pushToast('info', '已停用雲端同步（改為僅本機模式）');
         }}
-        onSyncFromSheet={() => syncAllFromSheet()}
-        onWriteOfficialMenu={() => {
+        onSyncFromSheet={() => syncAllFromSheet({ includeMenu: true })}
+        onWriteCurrentMenu={() => {
           setSheetModalOpen(false);
-          requestSyncMenuToSheet(
-            DEFAULT_PRODUCTS,
-            `確認將《${MENU_BRAND_TITLE}》8 項主菜單寫入 Google 試算表？`
-          );
+          requestSyncMenuToSheet(products);
         }}
-        isSyncing={isSyncing}
       />
 
       {/* Explicit Confirmation Dialog for Mutating Operations */}

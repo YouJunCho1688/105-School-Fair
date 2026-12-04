@@ -15,7 +15,7 @@ interface MenuManagerViewProps {
   products: Product[];
   quickNotes: string[];
   sheetConfig: SheetConfig | null;
-  isAuthenticated: boolean;
+  isConnected: boolean;
   isSyncing: boolean;
   onSaveProduct: (product: Product, isNew: boolean) => void;
   onDeleteProduct: (product: Product) => void;
@@ -33,7 +33,7 @@ export const MenuManagerView: React.FC<MenuManagerViewProps> = ({
   products,
   quickNotes,
   sheetConfig,
-  isAuthenticated,
+  isConnected,
   isSyncing,
   onSaveProduct,
   onDeleteProduct,
@@ -69,7 +69,7 @@ export const MenuManagerView: React.FC<MenuManagerViewProps> = ({
     return products.filter((p) => p.category === filterCategory);
   }, [products, filterCategory]);
 
-  const canSyncMenu = Boolean(isAuthenticated && sheetConfig && sheetConfig.menuSheetName);
+  const canSyncMenu = Boolean(isConnected && sheetConfig?.scriptUrl);
 
   const openAddModal = () => {
     setIsAddingNew(true);

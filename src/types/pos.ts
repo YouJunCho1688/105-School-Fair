@@ -50,11 +50,8 @@ export interface TransactionRecord {
 }
 
 export interface SheetConfig {
-  spreadsheetId: string;
-  spreadsheetTitle: string;
-  spreadsheetUrl: string;
-  transactionsSheetName: string;
-  menuSheetName: string;
+  scriptUrl: string;
+  label: string;
 }
 
 export interface ToastMessage {

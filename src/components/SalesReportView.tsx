@@ -13,7 +13,7 @@ import { PaymentMethod, SheetConfig, TransactionRecord } from '../types/pos';
 interface SalesReportViewProps {
   transactions: TransactionRecord[];
   sheetConfig: SheetConfig | null;
-  isAuthenticated: boolean;
+  isConnected: boolean;
   isSyncing: boolean;
   onSyncFromSheet: () => Promise<void>;
   onRequestRetrySyncOrder: (record: TransactionRecord) => void;
@@ -42,7 +42,7 @@ function getDaysAgoDateString(days: number): string {
 export const SalesReportView: React.FC<SalesReportViewProps> = ({
   transactions,
   sheetConfig,
-  isAuthenticated,
+  isConnected,
   isSyncing,
   onSyncFromSheet,
   onRequestRetrySyncOrder,
@@ -102,7 +102,7 @@ export const SalesReportView: React.FC<SalesReportViewProps> = ({
     });
   }, [transactions, dateFilter, searchQuery, todayStr, weekStartStr]);
 
-  const canSync = Boolean(isAuthenticated && sheetConfig);
+  const canSync = Boolean(isConnected && sheetConfig?.scriptUrl);
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
@@ -114,7 +114,7 @@ export const SalesReportView: React.FC<SalesReportViewProps> = ({
           </h1>
           <p className="mt-1 text-sm text-slate-500">
             統計基準日期：<span className="font-mono tabular-nums">{todayStr}</span>
-            {sheetConfig ? ` · 來源試算表：${sheetConfig.spreadsheetTitle}` : ' · 目前顯示本機暫存紀錄'}
+            {sheetConfig ? ` · 資料來源：${sheetConfig.label}` : ' · 目前顯示本機暫存紀錄'}
           </p>
         </div>
 

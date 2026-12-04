@@ -1,0 +1,6 @@
+{
+  "name": "雲端收銀台",
+  "description": "專為 11 吋平板設計的單頁式響應式收銀機系統，內建商品分類菜單、虛擬數字鍵盤、快捷備註標籤與 Google 試算表即時寫入與營收統計。",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -235,7 +235,11 @@ function parseOrderItem(raw: unknown, index: number): TransactionRecord | null {
 
   const orderIdStr = String(orderIdRaw ?? '').trim();
   const itemsSummary = String(itemsRaw ?? '').trim();
-  if (!orderIdStr && !itemsSummary && totalRaw == null) return null;
+  const hasEmptyBody =
+    !itemsSummary &&
+    (totalRaw === '' || totalRaw == null) &&
+    (dateRaw === '' || dateRaw == null);
+  if (hasEmptyBody || (!orderIdStr && !itemsSummary && totalRaw == null)) return null;
 
   const orderId = orderIdStr || `#${String(index + 1).padStart(3, '0')}`;
   const { timestamp, date } = normalizeTimestampAndDate(timestampRaw, dateRaw);
@@ -315,7 +319,7 @@ export async function fetchAllFromAppsScript(
   }
 
   const separator = trimmedUrl.includes('?') ? '&' : '?';
-  const requestUrl = `${trimmedUrl}${separator}_ts=${Date.now()}`;
+  const requestUrl = `${trimmedUrl}${separator}t=${Date.now()}`;
 
   const response = await fetch(requestUrl, {
     method: 'GET',
@@ -490,15 +494,10 @@ export async function updateTransactionStatusInAppsScript(
   newStatus: OrderStatus
 ): Promise<void> {
   await postToAppsScript(scriptUrl, {
-    action: 'updateStatus',
-    orderId: record.orderId,
+    sheet: '訂單',
+    action: 'update',
     訂單編號: record.orderId,
-    timestamp: record.timestamp,
-    結帳時間: record.timestamp,
-    status: newStatus,
-    newStatus,
     訂單狀態: newStatus,
-    sheetRowNumber: record.sheetRowNumber,
   });
 }
 
@@ -586,15 +585,14 @@ function doPost(e) {
       return jsonOut({ status: 'success' });
     }
 
-    if (action === 'updateStatus') {
+    if (action === 'update' || action === 'updateStatus') {
       const sheet = ss.getSheetByName('結帳紀錄');
       const values = sheet.getDataRange().getValues();
-      const targetId = String(data.orderId || data['訂單編號'] || '').trim();
-      const targetTs = String(data.timestamp || data['結帳時間'] || '').trim();
-      const nextStatus = data.status || data['訂單狀態'];
+      const targetId = String(data['訂單編號'] || data.orderId || '').trim();
+      const nextStatus = data['訂單狀態'] || data.status;
 
       for (let i = values.length - 1; i >= 1; i--) {
-        if (String(values[i][0]).trim() === targetId && (!targetTs || String(values[i][1]).trim() === targetTs)) {
+        if (String(values[i][0]).trim() === targetId) {
           sheet.getRange(i + 1, 10).setValue(nextStatus);
           return jsonOut({ status: 'success', row: i + 1 });
         }

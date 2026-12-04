@@ -191,6 +191,10 @@ export default function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
   const isSyncingRef = useRef(false);
+  const isWritingRef = useRef(false);
+  const updatingIdsRef = useRef<Set<string>>(new Set());
+  const syncEpochRef = useRef(0);
+  const fetchCounterRef = useRef(0);
   const didInitialSyncRef = useRef(false);
   const isSheetConnected = Boolean(sheetConfig?.scriptUrl);
 
@@ -279,12 +283,25 @@ export default function App() {
       overrideConfig?: SheetConfig;
       silent?: boolean;
       includeMenu?: boolean;
+      forceAfterWrite?: boolean;
     }) => {
       const cfg = options?.overrideConfig || sheetConfig;
       const silent = Boolean(options?.silent);
       const includeMenu = options?.includeMenu ?? true;
+      const forceAfterWrite = Boolean(options?.forceAfterWrite);
 
-      if (!cfg?.scriptUrl || isSyncingRef.current) return;
+      if (!cfg?.scriptUrl) return;
+
+      // Skip background/regular sync while a POST write is in flight so stale reads never overwrite UI
+      if (!forceAfterWrite && (isWritingRef.current || updatingIdsRef.current.size > 0)) {
+        return;
+      }
+      if (!forceAfterWrite && isSyncingRef.current) {
+        return;
+      }
+
+      const requestEpoch = syncEpochRef.current;
+      const requestFetchId = ++fetchCounterRef.current;
 
       isSyncingRef.current = true;
       setIsSyncing(true);
@@ -292,6 +309,15 @@ export default function App() {
         const { products: remoteMenu, transactions: remoteTx } = await fetchAllFromAppsScript(
           cfg.scriptUrl
         );
+
+        // Discard stale GET response if a write started during the request or a newer fetch superseded it
+        if (
+          requestEpoch !== syncEpochRef.current ||
+          requestFetchId !== fetchCounterRef.current ||
+          (!forceAfterWrite && (isWritingRef.current || updatingIdsRef.current.size > 0))
+        ) {
+          return;
+        }
 
         // Preserve unsynced local transactions so nothing is ever lost
         setTransactions((prev) => {
@@ -326,8 +352,10 @@ export default function App() {
           );
         }
       } finally {
-        isSyncingRef.current = false;
-        setIsSyncing(false);
+        if (requestFetchId === fetchCounterRef.current) {
+          isSyncingRef.current = false;
+          setIsSyncing(false);
+        }
       }
     },
     [sheetConfig, pushToast]
@@ -348,7 +376,13 @@ export default function App() {
     }
 
     const timer = window.setInterval(() => {
-      if (document.hidden || isSyncingRef.current || isConfirmLoading) {
+      if (
+        document.hidden ||
+        isSyncingRef.current ||
+        isWritingRef.current ||
+        updatingIdsRef.current.size > 0 ||
+        isConfirmLoading
+      ) {
         return;
       }
 
@@ -363,7 +397,12 @@ export default function App() {
     }, 1000);
 
     const handleVisibility = () => {
-      if (!document.hidden && !isSyncingRef.current) {
+      if (
+        !document.hidden &&
+        !isSyncingRef.current &&
+        !isWritingRef.current &&
+        updatingIdsRef.current.size === 0
+      ) {
         void syncAllFromSheet({ silent: true, includeMenu: activeTab !== 'menu' });
       }
     };
@@ -563,6 +602,9 @@ export default function App() {
         };
 
         if (sheetConfig?.scriptUrl) {
+          isWritingRef.current = true;
+          updatingIdsRef.current.add(seq.orderId);
+          syncEpochRef.current += 1;
           try {
             await appendTransactionToAppsScript(sheetConfig.scriptUrl, record);
             const syncedRecord: TransactionRecord = { ...record, syncedToSheet: true };
@@ -577,6 +619,11 @@ export default function App() {
               `訂單 ${seq.orderId}（${diningType}）結帳完成 · NT$ ${totalAmount.toLocaleString()}`,
               '已透過 Apps Script 寫入 Google 試算表。'
             );
+            await syncAllFromSheet({
+              silent: true,
+              includeMenu: false,
+              forceAfterWrite: true,
+            });
           } catch (err: unknown) {
             setTransactions((prev) => [record, ...prev]);
             setCart([]);
@@ -587,6 +634,11 @@ export default function App() {
               '寫入試算表失敗，已先暫存本機',
               err instanceof Error ? err.message : '可至「營收與紀錄」補同步。'
             );
+          } finally {
+            updatingIdsRef.current.delete(seq.orderId);
+            if (updatingIdsRef.current.size === 0) {
+              isWritingRef.current = false;
+            }
           }
         } else {
           setTransactions((prev) => [record, ...prev]);
@@ -639,6 +691,9 @@ export default function App() {
       tone: nextStatus === '完成' ? 'success' : 'primary',
       onConfirm: async () => {
         if (!sheetConfig?.scriptUrl) return;
+        isWritingRef.current = true;
+        updatingIdsRef.current.add(record.orderId);
+        syncEpochRef.current += 1;
         setUpdatingOrderId(record.orderId);
         try {
           await updateTransactionStatusInAppsScript(sheetConfig.scriptUrl, record, nextStatus);
@@ -656,6 +711,12 @@ export default function App() {
             `訂單 ${record.orderId} 已更新為「${nextStatus}」`,
             '已同步至 Google 試算表。'
           );
+          // Re-fetch fresh data from sheet after POST finishes before releasing write lock
+          await syncAllFromSheet({
+            silent: true,
+            includeMenu: false,
+            forceAfterWrite: true,
+          });
         } catch (err: unknown) {
           pushToast(
             'error',
@@ -663,6 +724,10 @@ export default function App() {
             err instanceof Error ? err.message : '請稍後再試或先手動同步。'
           );
         } finally {
+          updatingIdsRef.current.delete(record.orderId);
+          if (updatingIdsRef.current.size === 0) {
+            isWritingRef.current = false;
+          }
           setUpdatingOrderId(null);
         }
       },
